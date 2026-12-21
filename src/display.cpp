@@ -68,10 +68,10 @@ static uint32_t g_hold_start_ms = 0;
 static bool     g_in_long_press = false;
 
 /* Brightness levels — cycles dim→bright, wraps */
-static const uint8_t k_brightness[]  = {0, 40, 80, 120, 160, 200, 255};
-static const int     k_num_levels    = 7;
-static int           g_bright_idx    = 3;    /* start at 120 */
-static int           g_bright_dir    = -1;   /* -1 = dimming, +1 = brightening */
+static const uint8_t k_brightness[]  = {0, 50, 100, 150, 200, 255};
+static const int     k_num_levels    = 6;
+static int           g_bright_idx    = 1;    /* start at 50 */
+static int           g_bright_dir    = 1;   /* -1 = dimming, +1 = brightening */
 
 /* -------------------------------------------------------------------------
    TCA9554 LCD reset

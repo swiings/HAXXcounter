@@ -33,7 +33,7 @@
 /* =========================================================================
    Mode and RSSI threshold
    ========================================================================= */
-ScanMode CURRENT_SCAN_MODE = ScanMode::ALL_DEVICES;
+ScanMode CURRENT_SCAN_MODE = ScanMode::PEOPLE_ESTIMATE;
 static int g_rssi_threshold = RSSI_DEFAULT;
 
 /* =========================================================================
