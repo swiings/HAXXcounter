@@ -4,33 +4,51 @@
 #include <lvgl.h>
 #include "display.h"
 
-extern const lv_font_t font_counter;
-extern const lv_font_t font_counter_2d;
-extern const lv_font_t font_counter_3d;
-extern const lv_font_t font_counter_4d;
+/* Outline count fonts (scripts/outline_font.py): a white stroke drawn over a
+ * wider dark stroke with identical metrics, so the background shows through. */
+extern const lv_font_t font_counter_line,    font_counter_edge;
+extern const lv_font_t font_counter_2d_line, font_counter_2d_edge;
+extern const lv_font_t font_counter_3d_line, font_counter_3d_edge;
+extern const lv_font_t font_counter_4d_line, font_counter_4d_edge;
 
-static const lv_font_t *font_for_count(uint32_t n) {
-    if (n < 10)   return &font_counter;
-    if (n < 100)  return &font_counter_2d;
-    if (n < 1000) return &font_counter_3d;
-    return        &font_counter_4d;
+static const lv_font_t *font_for_count(uint32_t n, bool edge) {
+    if (n < 10)   return edge ? &font_counter_edge    : &font_counter_line;
+    if (n < 100)  return edge ? &font_counter_2d_edge : &font_counter_2d_line;
+    if (n < 1000) return edge ? &font_counter_3d_edge : &font_counter_3d_line;
+    return               edge ? &font_counter_4d_edge : &font_counter_4d_line;
 }
 
 /* ---- main labels ---- */
 static lv_obj_t *g_count_label  = nullptr;
+static lv_obj_t *g_count_edge   = nullptr;
 static lv_obj_t *g_footer_label = nullptr;
 static char      g_count_buf[16];
 
-/* ---- edge indicator fills (updated by ui_update_* functions) ---- */
-static lv_obj_t *g_rssi_fill = nullptr;
-static lv_obj_t *g_bat_fill  = nullptr;
+/* ---- edge gauges: an LED riding in a slot cut along the bezel ----
+ * Left = alert threshold as perceived distance (top = far, bottom = close),
+ * right = battery (top = full). */
+namespace gauge {
+constexpr int   R      = 212;   /* slot centreline radius (px) */
+constexpr int   SPAN   = 80;    /* degrees of arc per gauge */
+constexpr int   SLOT_W = 7;     /* black slot, matches the count font outline */
+constexpr int   RIM_W  = 3;     /* white rim each side of the slot */
+constexpr int   EDGE_W = 3;     /* dark edge outside the rim */
+constexpr int   LED_D  = 35;    /* LED diameter incl. bezel */
+/* LVGL angles: 0° = 3 o'clock, clockwise.  Bottom end of each arc: */
+constexpr int   LEFT_BOTTOM  = 180 - SPAN / 2;   /* rises clockwise */
+constexpr int   RIGHT_BOTTOM = SPAN / 2;         /* rises counter-clockwise */
+constexpr int   DRAG_STEP    = 5;                /* dBm detent while dragging */
+}
+static lv_obj_t *g_rssi_led = nullptr;
+static lv_obj_t *g_bat_led  = nullptr;
 
-/* ---- cached values so tap callbacks can show current readings ---- */
-static int  g_last_rssi_dbm    = -80;
-static int  g_last_bat_pct     = -1;
-static bool g_last_bat_charging = false;
+/* ---- threshold drag: hold the left LED, then slide it along the arc ---- */
+static void (*g_threshold_cb)(int dbm) = nullptr;
+static int  g_rssi_dbm        = RSSI_DEFAULT;  /* value the LED currently shows */
+static bool g_threshold_touch = false;         /* finger went down on the LED */
+static bool g_threshold_drag  = false;         /* held long enough — dragging */
 
-/* ---- charging bolt label (shown on the battery strip when charging) ---- */
+/* ---- charging bolt label (hidden until charging) ---- */
 static lv_obj_t *g_charge_label = nullptr;
 
 /* ---- RSSI overlay ---- */
@@ -38,12 +56,6 @@ static lv_obj_t   *g_rssi_box   = nullptr;
 static lv_obj_t   *g_rssi_label = nullptr;
 static lv_obj_t   *g_rssi_bar   = nullptr;
 static lv_timer_t *g_rssi_timer = nullptr;
-
-/* ---- battery overlay ---- */
-static lv_obj_t   *g_bat_box    = nullptr;
-static lv_obj_t   *g_bat_label  = nullptr;
-static lv_obj_t   *g_bat_bar    = nullptr;
-static lv_timer_t *g_bat_timer  = nullptr;
 
 /* ---- alert-mode overlay (brief text pop-up on PWR button press) ---- */
 static lv_obj_t   *g_alert_box   = nullptr;
@@ -74,42 +86,115 @@ static lv_obj_t *make_label_backdrop(lv_obj_t *parent,
     return box;
 }
 
-/* Create a thin edge strip. Returns the fill child.
- * out_track (optional): receives the track object so the caller can
- * register a click handler on it. */
-static lv_obj_t *make_edge_strip(lv_obj_t *parent, int x,
-                                  lv_color_t track_col, lv_color_t fill_col,
-                                  lv_obj_t **out_track = nullptr) {
-    constexpr int W = 3;
+/* Draw both gauge slots: dark edge, white rim, then the black slot on top —
+ * the same black/white technique as the count font outline. */
+static void gauge_slots_draw_cb(lv_event_t *e) {
+    using namespace gauge;
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+    const lv_point_t c = {DISPLAY_WIDTH / 2, DISPLAY_HEIGHT / 2};
+    const struct { int w; lv_color_t col; } bands[] = {
+        {SLOT_W + 2 * (RIM_W + EDGE_W), lv_color_black()},
+        {SLOT_W + 2 * RIM_W,            lv_color_make(176, 175, 154)},  /* metal rim */
+        {SLOT_W,                        lv_color_black()},
+    };
+    const uint16_t arcs[][2] = {
+        {LEFT_BOTTOM, LEFT_BOTTOM + SPAN},
+        {360 - RIGHT_BOTTOM, RIGHT_BOTTOM},
+    };
+    lv_draw_arc_dsc_t dsc;
+    lv_draw_arc_dsc_init(&dsc);
+    dsc.rounded = 1;
+    for (const auto &a : arcs) {
+        for (const auto &b : bands) {
+            dsc.width = b.w;
+            dsc.color = b.col;
+            /* radius is the outer edge; width grows inward */
+            lv_draw_arc(ctx, &dsc, &c, R + b.w / 2, a[0], a[1]);
+        }
+    }
+}
 
-    lv_obj_t *track = lv_obj_create(parent);
-    lv_obj_set_pos(track, x, 0);
-    lv_obj_set_size(track, W, DISPLAY_HEIGHT);
-    lv_obj_set_style_bg_color(track, track_col, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(track, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(track, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(track, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(track, 0, LV_PART_MAIN);
-    lv_obj_add_flag(track, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(track, LV_OBJ_FLAG_SCROLLABLE);
-    /* 3 px visual + 25 px each side = 53 px total touch target */
-    lv_obj_set_ext_click_area(track, 25);
+/* A dim round LED in a metal bezel.  Hidden until its first update. */
+static lv_obj_t *make_gauge_led(lv_obj_t *parent, lv_color_t col) {
+    lv_obj_t *led = lv_obj_create(parent);
+    lv_obj_remove_style_all(led);
+    lv_obj_set_size(led, gauge::LED_D, gauge::LED_D);
+    lv_obj_set_style_radius(led, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(led, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(led, lv_color_lighten(col, LV_OPA_20), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_color(led, lv_color_darken(col, LV_OPA_40), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_dir(led, LV_GRAD_DIR_VER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(led, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_color(led, lv_color_hex(0x8C939C), LV_PART_MAIN);
+    lv_obj_set_style_outline_width(led, 2, LV_PART_MAIN);
+    lv_obj_set_style_outline_color(led, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_outline_opa(led, LV_OPA_COVER, LV_PART_MAIN);
+    /* Lit up while being dragged */
+    lv_obj_set_style_bg_color(led, lv_color_lighten(col, LV_OPA_50), LV_STATE_USER_1);
+    lv_obj_set_style_bg_grad_color(led, col, LV_STATE_USER_1);
+    lv_obj_clear_flag(led, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(led, LV_OBJ_FLAG_HIDDEN);
+    return led;
+}
 
-    lv_obj_t *fill = lv_obj_create(track);
-    lv_obj_set_style_bg_color(fill, fill_col, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(fill, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(fill, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(fill, 0, LV_PART_MAIN);
-    lv_obj_clear_flag(fill, LV_OBJ_FLAG_SCROLLABLE);
-    /* Fill must not be independently clickable or touches on it won't
-     * propagate to the track's click handler. */
-    lv_obj_clear_flag(fill, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(fill, W, 0);
-    lv_obj_set_pos(fill, 0, DISPLAY_HEIGHT);
+/* Move an LED to fraction t (0 = bottom, 1 = top) of its arc. */
+static void place_gauge_led(lv_obj_t *led, float t, bool left) {
+    using namespace gauge;
+    t = constrain(t, 0.0f, 1.0f);
+    float deg = left ? LEFT_BOTTOM + t * SPAN : RIGHT_BOTTOM - t * SPAN;
+    float rad = deg * (float)M_PI / 180.0f;
+    lv_obj_set_pos(led, DISPLAY_WIDTH  / 2 + lroundf(R * cosf(rad)) - LED_D / 2,
+                        DISPLAY_HEIGHT / 2 + lroundf(R * sinf(rad)) - LED_D / 2);
+    lv_obj_clear_flag(led, LV_OBJ_FLAG_HIDDEN);
+}
 
-    if (out_track) *out_track = track;
-    return fill;
+/* Threshold as perceived distance: lower dBm reaches farther, so sits higher. */
+static float rssi_to_t(int dbm) {
+    return (float)(RSSI_MAX - dbm) / (float)(RSSI_MAX - RSSI_MIN);
+}
+
+/* Map a touch point to the threshold under it on the left arc, snapped to DRAG_STEP. */
+static int point_to_rssi(const lv_point_t &p) {
+    using namespace gauge;
+    float deg = atan2f(p.y - DISPLAY_HEIGHT / 2, p.x - DISPLAY_WIDTH / 2) * 180.0f / (float)M_PI;
+    if (deg < 0) deg += 360.0f;
+    float t = constrain((deg - LEFT_BOTTOM) / SPAN, 0.0f, 1.0f);
+    int dbm = lroundf((RSSI_MAX - t * (RSSI_MAX - RSSI_MIN)) / DRAG_STEP) * DRAG_STEP;
+    return constrain(dbm, RSSI_MIN, RSSI_MAX);
+}
+
+static void on_rssi_led_event(lv_event_t *e) {
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_PRESSED:
+        g_threshold_touch = true;
+        break;
+    case LV_EVENT_LONG_PRESSED:
+        g_threshold_drag = true;
+        lv_obj_add_state(g_rssi_led, LV_STATE_USER_1);
+        break;
+    case LV_EVENT_PRESSING: {
+        if (!g_threshold_drag) break;
+        lv_point_t p;
+        lv_indev_get_point(lv_indev_get_act(), &p);
+        int dbm = point_to_rssi(p);
+        if (dbm != g_rssi_dbm) {
+            g_rssi_dbm = dbm;
+            place_gauge_led(g_rssi_led, rssi_to_t(dbm), true);
+        }
+        break;
+    }
+    case LV_EVENT_RELEASED:
+    case LV_EVENT_PRESS_LOST:
+        if (g_threshold_drag) {
+            lv_obj_clear_state(g_rssi_led, LV_STATE_USER_1);
+            if (g_threshold_cb) g_threshold_cb(g_rssi_dbm);
+        }
+        g_threshold_drag  = false;
+        g_threshold_touch = false;
+        break;
+    default:
+        break;
+    }
 }
 
 /* =========================================================================
@@ -175,38 +260,6 @@ static void rssi_hide_cb(lv_timer_t * /*t*/) {
     g_rssi_timer = nullptr;
 }
 
-static void on_rssi_strip_tap(lv_event_t * /*e*/) {
-    ui_show_rssi_overlay(g_last_rssi_dbm);
-}
-
-/* =========================================================================
-   Battery overlay
-   ========================================================================= */
-static void bat_overlay_create() {
-    lv_obj_t *scr = lv_scr_act();
-    g_bat_box = make_overlay_box(scr);
-
-    g_bat_label = lv_label_create(g_bat_box);
-    lv_obj_set_style_text_font(g_bat_label, &lv_font_montserrat_22, LV_PART_MAIN);
-    lv_obj_set_style_text_color(g_bat_label, lv_color_white(), LV_PART_MAIN);
-    lv_obj_set_width(g_bat_label, LV_SIZE_CONTENT);
-    lv_obj_align(g_bat_label, LV_ALIGN_TOP_MID, 0, 0);
-
-    g_bat_bar = make_overlay_bar(g_bat_box, 0, 100,
-                                  lv_color_hex(0x40C040));
-    make_overlay_end_label(g_bat_box, "0%",   LV_ALIGN_TOP_LEFT);
-    make_overlay_end_label(g_bat_box, "100%", LV_ALIGN_TOP_RIGHT);
-}
-
-static void bat_hide_cb(lv_timer_t * /*t*/) {
-    if (g_bat_box) lv_obj_add_flag(g_bat_box, LV_OBJ_FLAG_HIDDEN);
-    g_bat_timer = nullptr;
-}
-
-static void on_bat_strip_tap(lv_event_t * /*e*/) {
-    ui_show_battery_overlay(g_last_bat_pct);
-}
-
 /* =========================================================================
    Alert-mode overlay (text pop-up, same pattern as RSSI/battery overlays)
    ========================================================================= */
@@ -231,6 +284,7 @@ static void alert_overlay_create(lv_obj_t *scr) {
 void ui_init() {
     lv_obj_t *scr = lv_scr_act();
     lv_obj_set_style_bg_opa(scr, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);   /* drags belong to the gauge */
 
     /* Background image */
     lv_obj_t *bg = lv_img_create(scr);
@@ -238,46 +292,49 @@ void ui_init() {
     lv_obj_set_pos(bg, 0, 0);
     lv_obj_set_size(bg, DISPLAY_WIDTH, DISPLAY_HEIGHT);
 
-    /* Left edge — RSSI indicator, tap shows RSSI overlay */
-    lv_obj_t *rssi_track = nullptr;
-    g_rssi_fill = make_edge_strip(scr, 0,
-                                   lv_color_hex(0x0A1015),
-                                   lv_color_hex(0x1A6080),
-                                   &rssi_track);
-    lv_obj_add_event_cb(rssi_track, on_rssi_strip_tap, LV_EVENT_CLICKED, nullptr);
-
-    /* Right edge — battery indicator, tap shows battery overlay */
-    lv_obj_t *bat_track = nullptr;
-    g_bat_fill = make_edge_strip(scr, DISPLAY_WIDTH - 3,
-                                  lv_color_hex(0x0A1010),
-                                  lv_color_hex(0x206020),
-                                  &bat_track);
-    lv_obj_add_event_cb(bat_track, on_bat_strip_tap, LV_EVENT_CLICKED, nullptr);
+    /* Edge gauges — slots drawn on a full-screen layer, LEDs on top */
+    lv_obj_t *slots = lv_obj_create(scr);
+    lv_obj_remove_style_all(slots);
+    lv_obj_set_size(slots, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_obj_clear_flag(slots, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(slots, gauge_slots_draw_cb, LV_EVENT_DRAW_MAIN, nullptr);
+    g_rssi_led = make_gauge_led(scr, lv_color_hex(0x178A55));   /* emerald */
+    lv_obj_add_flag(g_rssi_led, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(g_rssi_led, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_set_ext_click_area(g_rssi_led, 10);
+    lv_obj_add_event_cb(g_rssi_led, on_rssi_led_event, LV_EVENT_ALL, nullptr);
+    g_bat_led  = make_gauge_led(scr, lv_color_hex(0xB34A0F));   /* burnt orange */
 
     /* Header */
-    lv_obj_t *title_box = make_label_backdrop(scr, LV_ALIGN_TOP_MID, 14);
+    lv_obj_t *title_box = make_label_backdrop(scr, LV_ALIGN_TOP_MID, 40);
     lv_obj_t *title = lv_label_create(title_box);
     lv_label_set_text_fmt(title, "HAXXcounter %s", HAXXCOUNTER_VERSION);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_22, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(0xC0C0FF), LV_PART_MAIN);
     lv_obj_center(title);
 
-    /* Count */
+    /* Count — dark edge layer first, white outline on top */
+    g_count_edge = lv_label_create(scr);
+    lv_label_set_text(g_count_edge, "0");
+    lv_obj_set_style_text_font(g_count_edge, font_for_count(0, true), LV_PART_MAIN);
+    lv_obj_set_style_text_color(g_count_edge, lv_color_black(), LV_PART_MAIN);
+    lv_obj_center(g_count_edge);
+
     g_count_label = lv_label_create(scr);
     lv_label_set_text(g_count_label, "0");
-    lv_obj_set_style_text_font(g_count_label, font_for_count(0), LV_PART_MAIN);
+    lv_obj_set_style_text_font(g_count_label, font_for_count(0, false), LV_PART_MAIN);
     lv_obj_set_style_text_color(g_count_label, lv_color_white(), LV_PART_MAIN);
     lv_obj_center(g_count_label);
 
     /* Footer */
-    lv_obj_t *footer_box = make_label_backdrop(scr, LV_ALIGN_BOTTOM_MID, -14);
+    lv_obj_t *footer_box = make_label_backdrop(scr, LV_ALIGN_BOTTOM_MID, -40);
     g_footer_label = lv_label_create(footer_box);
     lv_label_set_text(g_footer_label, "all devices");
     lv_obj_set_style_text_font(g_footer_label, &lv_font_montserrat_22, LV_PART_MAIN);
     lv_obj_set_style_text_color(g_footer_label, lv_color_hex(0x80C0FF), LV_PART_MAIN);
     lv_obj_center(g_footer_label);
 
-    /* Charging bolt — floats above the battery strip, hidden until charging */
+    /* Charging bolt — hidden until charging */
     g_charge_label = lv_label_create(scr);
     lv_label_set_text(g_charge_label, LV_SYMBOL_CHARGE);
     lv_obj_set_style_text_font(g_charge_label, &lv_font_montserrat_22, LV_PART_MAIN);
@@ -301,9 +358,14 @@ void ui_init() {
 }
 
 void ui_set_count(uint32_t count) {
-    if (!g_count_label) return;
+    static uint32_t shown = UINT32_MAX;
+    if (!g_count_label || count == shown) return;   /* skip needless redraws */
+    shown = count;
     snprintf(g_count_buf, sizeof(g_count_buf), "%lu", (unsigned long)count);
-    lv_obj_set_style_text_font(g_count_label, font_for_count(count), LV_PART_MAIN);
+    lv_obj_set_style_text_font(g_count_edge, font_for_count(count, true), LV_PART_MAIN);
+    lv_label_set_text(g_count_edge, g_count_buf);
+    lv_obj_center(g_count_edge);
+    lv_obj_set_style_text_font(g_count_label, font_for_count(count, false), LV_PART_MAIN);
     lv_label_set_text(g_count_label, g_count_buf);
     lv_obj_center(g_count_label);
 }
@@ -328,58 +390,22 @@ void ui_show_rssi_overlay(int dbm) {
     }
 }
 
-void ui_show_battery_overlay(int pct) {
-    if (!g_bat_box) bat_overlay_create();
-    char buf[40];
-    if (pct < 0)
-        snprintf(buf, sizeof(buf), "battery: --");
-    else if (g_last_bat_charging)
-        snprintf(buf, sizeof(buf), "battery: %d%% " LV_SYMBOL_CHARGE, pct);
-    else
-        snprintf(buf, sizeof(buf), "battery: %d%%", pct);
-    lv_label_set_text(g_bat_label, buf);
-    if (pct >= 0) {
-        lv_bar_set_value(g_bat_bar, pct, LV_ANIM_ON);
-        lv_color_t col = (pct > 50) ? lv_color_hex(0x40C040)
-                       : (pct > 20) ? lv_color_hex(0xC08020)
-                                    : lv_color_hex(0xC02020);
-        lv_obj_set_style_bg_color(g_bat_bar, col, LV_PART_INDICATOR);
-    }
-    lv_obj_clear_flag(g_bat_box, LV_OBJ_FLAG_HIDDEN);
-    if (g_bat_timer) lv_timer_reset(g_bat_timer);
-    else {
-        g_bat_timer = lv_timer_create(bat_hide_cb, 2000, nullptr);
-        lv_timer_set_repeat_count(g_bat_timer, 1);
-    }
+void ui_update_rssi_indicator(int dbm) {
+    if (!g_rssi_led || g_threshold_drag) return;   /* finger owns it mid-drag */
+    g_rssi_dbm = dbm;
+    place_gauge_led(g_rssi_led, rssi_to_t(dbm), true);
 }
 
-void ui_update_rssi_indicator(int dbm) {
-    g_last_rssi_dbm = dbm;   /* cache for tap callback */
-    if (!g_rssi_fill) return;
-    float pct = (float)(dbm - RSSI_MIN) / (float)(RSSI_MAX - RSSI_MIN);
-    pct = constrain(pct, 0.0f, 1.0f);
-    int h = (int)(pct * DISPLAY_HEIGHT);
-    lv_obj_set_pos(g_rssi_fill, 0, DISPLAY_HEIGHT - h);
-    lv_obj_set_height(g_rssi_fill, h);
+void ui_on_threshold_set(void (*cb)(int dbm)) {
+    g_threshold_cb = cb;
+}
+
+bool ui_threshold_touch_active() {
+    return g_threshold_touch;
 }
 
 void ui_update_battery_indicator(int pct, bool charging) {
-    g_last_bat_pct      = pct;
-    g_last_bat_charging = charging;
-    if (!g_bat_fill || pct < 0) return;
-
-    int h = (pct * DISPLAY_HEIGHT) / 100;
-    lv_obj_set_pos(g_bat_fill, 0, DISPLAY_HEIGHT - h);
-    lv_obj_set_height(g_bat_fill, h);
-
-    lv_color_t col;
-    if (charging)
-        col = lv_color_hex(0x008080);           /* teal — unmistakably "charging" */
-    else
-        col = (pct > 50) ? lv_color_hex(0x206020)
-            : (pct > 20) ? lv_color_hex(0x705020)
-                         : lv_color_hex(0x702020);
-    lv_obj_set_style_bg_color(g_bat_fill, col, LV_PART_MAIN);
+    if (g_bat_led && pct >= 0) place_gauge_led(g_bat_led, pct / 100.0f, false);
 
     if (g_charge_label) {
         if (charging) lv_obj_clear_flag(g_charge_label, LV_OBJ_FLAG_HIDDEN);

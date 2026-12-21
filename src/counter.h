@@ -13,7 +13,7 @@ constexpr uint32_t HAXXCOUNTER_BUILD_NUMBER = BUILD_NUMBER;
 #define HAXXCOUNTER_STRINGIFY(x) HAXXCOUNTER_STRINGIFY_(x)
 
 /** HAXXcounter Build Version — trailing component is HAXXCOUNTER_BUILD_NUMBER */
-constexpr const char *HAXXCOUNTER_VERSION = "v0.14." HAXXCOUNTER_STRINGIFY(BUILD_NUMBER);
+constexpr const char *HAXXCOUNTER_VERSION = "v0.15." HAXXCOUNTER_STRINGIFY(BUILD_NUMBER);
 
 /** Sliding-window duration in milliseconds (60 s) */
 constexpr uint32_t DEDUP_WINDOW_MS   = 60'000;

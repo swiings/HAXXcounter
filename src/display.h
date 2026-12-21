@@ -1,11 +1,12 @@
 #pragma once
 #include <Arduino.h>
+#include "board.h"
 
-/* Physical panel dimensions for Waveshare ESP32-S3-Touch-AMOLED-1.8 */
-constexpr int16_t DISPLAY_WIDTH  = 368;
-constexpr int16_t DISPLAY_HEIGHT = 448;
+/* Physical panel dimensions for Waveshare ESP32-S3-Touch-AMOLED-1.75C */
+constexpr int16_t DISPLAY_WIDTH  = board::LCD_WIDTH;
+constexpr int16_t DISPLAY_HEIGHT = board::LCD_HEIGHT;
 
-/** Swipe direction reported by the FT3168 touch controller. */
+/** Swipe direction reported by the touch controller. */
 enum TouchGesture {
     GESTURE_NONE,
     GESTURE_SWIPE_UP,
@@ -13,11 +14,12 @@ enum TouchGesture {
 };
 
 /**
- * Initialise the SH8601 AMOLED over QSPI, then configure LVGL with a
- * PSRAM-backed draw buffer and register the display + touch drivers.
- * Must be called before any lv_* UI calls.
+ * Initialise the CO5300 AMOLED over QSPI with LGFX, then configure LVGL
+ * with PSRAM-backed draw buffers and register the display + touch drivers.
+ * Requires powered hardware and an initialised I2C bus.
+ * Returns false on failure; must succeed before any lv_* UI calls.
  */
-void display_init();
+bool display_init();
 
 /** Returns and clears the most recent swipe gesture. */
 TouchGesture display_pop_gesture();

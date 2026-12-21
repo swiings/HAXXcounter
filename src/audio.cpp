@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "board.h"
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -6,13 +7,13 @@
 #include <ESP_I2S.h>
 
 /* -------------------------------------------------------------------------
-   Board pin assignments (Waveshare ESP32-S3-Touch-AMOLED-1.8)
+   Board pin assignments (Waveshare ESP32-S3-Touch-AMOLED-1.75C)
    ------------------------------------------------------------------------- */
-#define PIN_I2S_MCLK   16
-#define PIN_I2S_BCLK    9
-#define PIN_I2S_WS     45
-#define PIN_I2S_DOUT    8   /* ESP32 data out → ES8311 DSDIN (speaker path) */
-#define PIN_PA         46   /* Speaker-amp enable, active HIGH */
+#define PIN_I2S_MCLK   board::I2S_MCLK
+#define PIN_I2S_BCLK   board::I2S_BCLK
+#define PIN_I2S_WS     board::I2S_WS
+#define PIN_I2S_DOUT   board::I2S_DOUT
+#define PIN_PA        board::PA_ENABLE
 
 #define ES8311_ADDR   0x18
 

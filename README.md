@@ -3,7 +3,7 @@
 <img width="768" height="1024" alt="437A1B17-C389-4947-9CC7-85FDB370E0C0_1_105_c" src="https://github.com/user-attachments/assets/1f36220a-08e6-448f-bf8a-0c639025c490" />
 
 
-HAXXcounter is a handheld nearby-device counter for the Waveshare ESP32-S3-Touch-AMOLED-1.8. It passively observes Bluetooth Low Energy (BLE) advertisements and Wi-Fi management traffic, shows a deduplicated count on the AMOLED display, and can alert when the count changes.
+HAXXcounter is a handheld nearby-device counter targeting the Waveshare ESP32-S3-Touch-AMOLED-1.75C. It passively observes Bluetooth Low Energy (BLE) advertisements and Wi-Fi management traffic, shows a deduplicated count on the AMOLED display, and can alert when the count changes.
 
 This is an experimental proximity signal counter. It also includes an experimental **people estimate** that groups devices which appear to travel together, but it is not a reliable people-counting system. A device may represent one person, several devices may belong to one person, and some nearby devices will not advertise or probe while they are idle.
 
@@ -24,15 +24,48 @@ This is an experimental proximity signal counter. It also includes an experiment
 
 The firmware is configured for:
 
-- [Waveshare ESP32-S3-Touch-AMOLED-1.8](https://www.waveshare.com/esp32-s3-touch-amoled-1.8.htm)
+- Waveshare ESP32-S3-Touch-AMOLED-1.75C
 - ESP32-S3R8 at 240 MHz
-- 16 MB QIO flash and 8 MB OPI PSRAM
-- SH8601 368 x 448 AMOLED display
-- FT3168 touch controller
+- 32 MB DIO flash at 40 MHz and 8 MB Octal PSRAM (`dio_opi`)
+- CO5300 466 x 466 round AMOLED display over 4-bit QSPI using LovyanGFX
+- CST9217 touch controller at I2C address `0x5A`
 - AXP2101 power-management IC
 - ES8311 audio codec
 
 The default PlatformIO board definition is `esp32-s3-devkitc-1`, with the board-specific memory settings supplied in [platformio.ini](platformio.ini).
+
+The pin map in [src/board.h](src/board.h) follows the Waveshare 1.75C schematic and ESP-IDF BSP:
+
+| Interface | GPIOs |
+| --- | --- |
+| Shared I2C (AXP2101, touch, audio) | SDA 15, SCL 14 |
+| Display QSPI | CLK 38, CS 12, IO0/1/2/3 4/5/6/7 |
+| Display reset | 1 |
+| Touch reset / interrupt | 2 / 11 |
+| Audio | MCLK 16, BCLK 9, WS 45, DOUT 8, amplifier enable 46 |
+
+GPIO2 is touch reset, not I2C SCL. `opi_opi` selects Octal flash as well as
+Octal PSRAM and is not the DIO-flash configuration used here. The project-owned [partitions_32MB.csv](partitions_32MB.csv) retains two OTA application slots.
+
+Boot initializes I2C and the AXP2101 first, before serial startup or any display
+access. The schematic connects display and touch power to DC1's 3.3 V rail;
+firmware explicitly enables and verifies that rail without changing unrelated
+PMIC outputs. Boot then checks for 32 MB flash and 8 MB PSRAM. Both LVGL display
+buffers are allocated exclusively with `MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT`;
+LGFX flushes synchronously before releasing a buffer back to LVGL.
+
+The CO5300 profile uses the reset timing from Waveshare's
+[Arduino driver](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C/blob/main/examples/arduino/libraries/GFX_Library_for_Arduino/src/display/Arduino_CO5300.cpp):
+10 ms high, 200 ms low, and 200 ms recovery. Its initialization brightness is
+255, matching the [1.75C BSP](https://github.com/waveshareteam/Waveshare-ESP32-components/blob/010c5fb39ea7f0e996efd1f8e162cc70e569e57f/bsp/esp32_s3_touch_amoled_1_75c/esp32_s3_touch_amoled_1_75c.c).
+After configuration, it waits 600 ms, sends sleep-out (`0x11`), waits another
+600 ms, and sends display-on (`0x29`). Normal UI brightness is then set to
+120/255. `D8` identifies this startup profile; it does not confirm panel response.
+
+Power, memory, panel, touch, allocation, or LVGL registration failures halt boot
+with a serial diagnostic rather than continuing into UI initialization.
+The original UI layouts, fonts, counter, and alert logic are unchanged.
+The round screen may clip existing UI elements; adapting the layout is deferred.
 
 ## How It Works
 
@@ -86,10 +119,12 @@ In practice, a person sitting still with a phone and a watch reads as 2 people, 
 
 - [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/index.html) or the PlatformIO IDE extension for VS Code
 - A USB data cable connected to the ESP32-S3 board
+- A project path without spaces (ESP-IDF rejects paths containing whitespace)
 
 PlatformIO automatically installs the project dependencies:
 
-- Arduino GFX Library
+- LovyanGFX 1.2.32
+- SensorLib 0.3.3 (CST9217 touch, matching the supplied Waveshare examples)
 - LVGL 8
 - NimBLE-Arduino
 - XPowersLib
@@ -106,6 +141,57 @@ platformio device monitor --baud 115200
 
 Each build automatically increments the local firmware build number through `scripts/bump_build_number.py`.
 
+The platform is pinned to pioarduino 53.03.13, Arduino-ESP32 3.1.3 and ESP-IDF
+5.3.2. Arduino is built as an ESP-IDF component to retain the existing `setup()`,
+`loop()` and `ESP_I2S` APIs. [sdkconfig.defaults](sdkconfig.defaults) configures
+the source-built bootloader and SDK for DIO flash at 40 MHz and Octal PSRAM
+at 80 MHz.
+
+An Arduino-only build is insufficient for the strict 40 MHz flash requirement:
+its precompiled SDK can restore an 80 MHz flash clock during PSRAM
+initialization even when the image header specifies 40 MHz. This project builds
+the SDK from source instead and rejects incompatible memory settings at compile
+time.
+
+Toolchain packages are isolated in `.pio/packages` so source-SDK customization
+does not affect other ESP32 projects. Unused Arduino cloud, speech, and Zigbee
+components are excluded; the ESP-I2S decoder dependency is pinned in
+[dependencies.lock](dependencies.lock). The first build downloads the SDK and
+tools and takes longer than subsequent builds.
+
+The generated `sdkconfig.haxxcounter` is local and ignored by Git. After changing
+[sdkconfig.defaults](sdkconfig.defaults), regenerate that local configuration
+with `platformio run --target clean --environment haxxcounter`, remove the
+generated `sdkconfig.haxxcounter`, and build again.
+
+### Hardware Bring-up
+
+After upload, use the serial monitor to verify:
+
+1. The bootloader reports DIO, 40 MHz, and 32 MB flash.
+2. `P1` reports AXP2101 ready, DC1 at 3300 mV, SDA 15 and SCL 14.
+3. `S1` reports `flash=33554432 bytes PSRAM=8388608 bytes`.
+4. `D4` reports `466x466 AMOLED ready`, followed by `S2` ready.
+5. Colors, touch coordinates, swipe direction, touch lock, and hold-to-adjust
+   brightness work correctly. The UI has not been redesigned for the round panel.
+6. USB-powered and battery-powered cold starts both work, including repeated
+   power cycles. Check for shearing or corrupted pixels while scanning.
+
+Compilation and host tests cannot verify physical panel, PMIC, or touch behavior;
+these checks require the actual 1.75C board.
+
+For dark-screen diagnosis, `HAXXCOUNTER_DISPLAY_SELF_TEST=1` is temporarily
+enabled in [platformio.ini](platformio.ini). Before touch, LVGL, or radio
+initialization, it draws full-screen red, green, and blue for one second each
+at maximum brightness, then clears to black and restores the normal brightness.
+`D6` logs each requested color; `D7` logs the first submitted LVGL flush.
+Neither log is an acknowledgement from the panel.
+
+If the color test stays dark, investigate panel power, reset, QSPI communication,
+and controller initialization rather than LVGL. If the colors appear but the
+UI does not, use `D7` to check whether LVGL submits pixels. Set the flag to `0`
+and rebuild to remove the test, its three-second boot delay, and diagnostic logs.
+
 ### Host Tests
 
 The classifier and people estimator have no hardware dependencies and can be tested on the host:
@@ -113,6 +199,7 @@ The classifier and people estimator have no hardware dependencies and can be tes
 ```sh
 c++ -std=c++17 -Isrc tests/ble_classify_test.cpp src/ble_classify.cpp -o /tmp/ble_test && /tmp/ble_test
 c++ -std=c++17 -Isrc tests/person_estimator_test.cpp src/person_estimator.cpp -o /tmp/pe_test && /tmp/pe_test
+c++ -std=c++17 -Isrc tests/board_config_test.cpp -o /tmp/board_test && /tmp/board_test
 ```
 
 ## Serial Diagnostics
@@ -145,6 +232,8 @@ src/
   ble_classify.cpp      BLE advertisement parsing and device classification
   person_estimator.cpp  Experimental people estimate (device grouping)
   display.cpp           AMOLED display and touch driver
+  board.h               1.75C hardware pin map and panel dimensions
+  lgfx_board.h          CO5300 QSPI configuration and panel initialization
   ui.cpp                LVGL user interface
   alert.cpp             Visual and audio alert behavior
   audio.cpp             ES8311 audio output
@@ -153,6 +242,9 @@ Docs/                   Design notes, including person-counting-design.md
 include/
   lv_conf.h             LVGL configuration
 scripts/                PlatformIO build helpers
+sdkconfig.defaults      Source-SDK flash, PSRAM, Arduino and radio configuration
+partitions_32MB.csv     32 MB flash partition map
+dependencies.lock       ESP-IDF managed component version lock
 ```
 
 ## License

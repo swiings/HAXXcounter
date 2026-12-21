@@ -3,12 +3,21 @@
 #include <lvgl.h>
 #include <XPowersLib.h>
 #include <esp_log.h>
+#include <sdkconfig.h>
+
+#if !CONFIG_ESPTOOLPY_FLASHMODE_DIO || !CONFIG_ESPTOOLPY_FLASHFREQ_40M || !CONFIG_ESPTOOLPY_FLASHSIZE_32MB
+#error "The 1.75C requires a source-built SDK with 32 MB DIO flash at 40 MHz"
+#endif
+#if !CONFIG_SPIRAM || !CONFIG_SPIRAM_MODE_OCT
+#error "The 1.75C requires Octal PSRAM"
+#endif
 
 #include "display.h"
 #include "ui.h"
 #include "counter.h"
 #include "audio.h"
 #include "alert.h"
+#include "board.h"
 
 /* =========================================================================
    AXP2101 battery (PMIC on same I2C bus, address 0x34)
@@ -22,11 +31,27 @@ static bool g_bat_charging = false;
 static int loop_delay = 500;     /* main loop delay in milliseconds */
 static int status_delay = 15000; /* status log interval in milliseconds (15 seconds) */
 
-static void battery_init()
+static bool board_power_init()
 {
-    /* Wire is already initialised by display_init(); pass -1 to skip re-init */
+    if (!Wire.begin(board::I2C_SDA, board::I2C_SCL, board::I2C_FREQUENCY))
+        return false;
     g_pmu_ok = PMU.begin(Wire, AXP2101_SLAVE_ADDRESS, -1, -1);
-    Serial.printf("%06lu %-11s P1  AXP2101: %s\n", millis() / 10, "[battery]", g_pmu_ok ? "found" : "not found");
+    if (!g_pmu_ok)
+        return false;
+
+    // The 1.75C schematic powers the AMOLED and touch from DC1's VCC3V3 rail.
+    if (!PMU.setDC1Voltage(3300) || !PMU.enableDC1())
+        return false;
+    delay(20);
+    return PMU.isEnableDC1() && PMU.getDC1Voltage() == 3300;
+}
+
+static void boot_halt(const char *reason)
+{
+    Serial.printf("%06lu %-11s S0  BOOT HALTED: %s\n", millis() / 10, "[status]", reason);
+    Serial.flush();
+    while (true)
+        delay(1000);
 }
 
 static void battery_refresh()
@@ -43,7 +68,7 @@ static bool battery_charging() { return g_bat_charging; }
 /* =========================================================================
    Boot button — GPIO0, active-low
    ========================================================================= */
-#define PIN_BOOT_BTN 0
+#define PIN_BOOT_BTN board::BOOT_BUTTON
 #define BOOT_LONG_PRESS_MS 2000
 
 static int g_btn_last = HIGH;
@@ -108,9 +133,14 @@ static void pwr_button_poll()
     }
 }
 
+/* Swipe-to-set threshold — disabled in favour of dragging the gauge LED.
+ * Set to 1 to bring it back (directions: up = farther, down = closer). */
+#define ENABLE_SWIPE_THRESHOLD 0
+
 /* =========================================================================
-   Touch gesture — swipe up = tighten (close), swipe down = loosen (far)
+   Touch gesture — swipe up = loosen (farther), swipe down = tighten (closer)
    ========================================================================= */
+#if ENABLE_SWIPE_THRESHOLD
 static void gesture_poll()
 {
     TouchGesture g = display_pop_gesture();
@@ -119,8 +149,8 @@ static void gesture_poll()
 
     int cur = counter_get_rssi();
     int next = (g == GESTURE_SWIPE_UP)
-                   ? min(RSSI_MAX, cur + RSSI_STEP)  /* tighter → close */
-                   : max(RSSI_MIN, cur - RSSI_STEP); /* looser  → far   */
+                   ? max(RSSI_MIN, cur - RSSI_STEP)  /* looser  → farther */
+                   : min(RSSI_MAX, cur + RSSI_STEP); /* tighter → closer  */
 
     if (next != cur)
     {
@@ -130,24 +160,47 @@ static void gesture_poll()
         ui_set_footer(counter_mode_label()); /* footer text embeds the dBm threshold */
     }
 }
+#endif
+
+/* Threshold LED released after a drag — commit the new value */
+static void on_threshold_set(int dbm)
+{
+    if (dbm != counter_get_rssi())
+    {
+        counter_set_rssi(dbm);
+        ui_set_footer(counter_mode_label()); /* footer text embeds the dBm threshold */
+    }
+    ui_update_rssi_indicator(counter_get_rssi());
+    ui_show_rssi_overlay(counter_get_rssi());
+}
 
 /* =========================================================================
    Arduino entry points
    ========================================================================= */
 void setup()
 {
+    const bool power_ready = board_power_init();
     Serial.begin(115200);
     delay(200);
-    /* FT3168 touch controller NACKs the first I2C read after its ~14s idle
-     * low-power timeout. The code handles this gracefully; suppress the log spam. */
     esp_log_level_set("i2c.master", ESP_LOG_NONE);
     esp_log_level_set("esp32-hal-i2c-ng.c", ESP_LOG_NONE);
     esp_log_level_set("Wire.cpp", ESP_LOG_NONE);
     Serial.printf("\n%06lu %-11s S1  HAXXcounter %s booting\n", millis() / 10, "[status]", HAXXCOUNTER_VERSION);
 
+    if (!power_ready)
+        boot_halt("AXP2101/I2C or VCC3V3 power rail initialization failed");
+    Serial.printf("%06lu %-11s P1  AXP2101 ready, DC1=3300 mV, I2C SDA=%d SCL=%d\n",
+                  millis() / 10, "[battery]", board::I2C_SDA, board::I2C_SCL);
+    Serial.printf("%06lu %-11s S1  flash=%u bytes PSRAM=%u bytes\n",
+                  millis() / 10, "[status]", ESP.getFlashChipSize(), ESP.getPsramSize());
+    if (ESP.getFlashChipSize() != 32u * 1024u * 1024u)
+        boot_halt("Expected 32 MB flash");
+    if (!psramFound() || ESP.getPsramSize() != 8u * 1024u * 1024u)
+        boot_halt("Expected 8 MB Octal PSRAM");
+
     pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
-    display_init(); /* initialises I2C */
-    battery_init(); /* uses I2C — must come after display_init */
+    if (!display_init())
+        boot_halt("Display/touch initialization failed");
     ui_init();
     counter_init();
 
@@ -167,6 +220,7 @@ void setup()
     battery_refresh();
     ui_set_footer(counter_mode_label());
     ui_update_rssi_indicator(counter_get_rssi());
+    ui_on_threshold_set(on_threshold_set);
     ui_update_battery_indicator(battery_percent(), battery_charging());
 
     Serial.printf("%06lu %-11s S2  HAXXcounter %s ready  RSSI: %d dBm  battery: %d%%\n",
@@ -184,7 +238,9 @@ void loop()
     counter_tick();
     button_poll();
     pwr_button_poll();
+#if ENABLE_SWIPE_THRESHOLD
     gesture_poll();
+#endif
     const uint32_t cur_count = counter_get(static_cast<uint8_t>(CURRENT_SCAN_MODE));
     ui_set_count(cur_count);
     alert_tick(cur_count);
@@ -192,8 +248,9 @@ void loop()
 
     uint32_t now = millis();
 
-    /* Brightness — step every 400 ms while finger held stationary */
-    bool lp = display_long_press_active();
+    /* Brightness — step every 400 ms while finger held stationary
+     * (not while the hold is on the threshold LED) */
+    bool lp = display_long_press_active() && !ui_threshold_touch_active();
     if (lp)
     {
         if (!g_was_long_press || (now - g_brightness_ms) >= 300)
@@ -229,5 +286,15 @@ void loop()
         ui_update_battery_indicator(battery_percent(), battery_charging());
     }
 
-    delay(loop_delay);
+    /* Keep LVGL — and with it the touch read — serviced while idling, so
+     * touches and drags get sampled every ~30 ms instead of once per loop_delay. */
+    const uint32_t idle_until = millis() + loop_delay;
+    while ((int32_t)(idle_until - millis()) > 0)
+    {
+        lv_timer_handler();
+#if ENABLE_SWIPE_THRESHOLD
+        gesture_poll();
+#endif
+        delay(10);
+    }
 }
