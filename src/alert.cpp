@@ -2,14 +2,14 @@
 #include "audio.h"
 #include "ui.h"
 
-static AlertMode g_mode      = ALERT_OFF;
+static AlertMode g_mode      = ALERT_VISUAL;
 static uint32_t  g_threshold = 0;
 
 #define CLR_RED     "\033[31m"
 #define CLR_RESET   "\033[0m"
 
 void alert_init() {
-    g_mode      = ALERT_OFF;
+    g_mode      = ALERT_VISUAL;
     g_threshold = 0;
 }
 
